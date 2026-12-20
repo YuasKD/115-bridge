@@ -94,11 +94,18 @@ def _check_component(value: str, what: str) -> None:
 
 
 def _sha1_file(path: Path) -> str:
-    h = hashlib.sha1()
     with path.open("rb") as f:
-        while chunk := f.read(CHUNK_BYTES):
-            h.update(chunk)
-    return h.hexdigest()
+        fadvise = getattr(os, "posix_fadvise", None)
+        sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+        if fadvise is not None and sequential is not None:
+            with contextlib.suppress(OSError):
+                fadvise(f.fileno(), 0, 0, sequential)
+        digest = hashlib.file_digest(f, "sha1").hexdigest()
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is not None and dontneed is not None:
+            with contextlib.suppress(OSError):
+                fadvise(f.fileno(), 0, 0, dontneed)
+        return digest
 
 
 def _size_matches(path: Path, size: int) -> bool:

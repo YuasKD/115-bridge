@@ -72,13 +72,16 @@ import logging
 import os
 import re
 import shutil
+import ssl
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import IO, Any
+from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
 from bridge.clock import Clock
@@ -86,6 +89,13 @@ from bridge.cloud.protocol import CloudClient, CloudError, NetworkError
 from bridge.config import FetchConfig
 from bridge.db.repo import Stage, TaskFile, TaskRepo, TaskUpdate
 from bridge.log import log_event
+from bridge.pipeline.direct_io import (
+    DirectProtocolError,
+    DirectSegmentWriter,
+    ExtraBytesError,
+    url_uses_proxy,
+    write_at,
+)
 from bridge.pipeline.progress import ProgressTracker
 
 logger = logging.getLogger(__name__)
@@ -99,6 +109,7 @@ DEFAULT_CHECKPOINT_SECONDS = 10.0
 DEFAULT_WRITE_BLOCK_BYTES = 1024 * 1024  # 攒够这么多才切一次线程写盘
 READ_CHUNK_BYTES = 1024 * 1024  # 读线程每块大小
 QUEUE_DEPTH = 4  # 每个连接最多在途（已读出、尚未被事件循环取走）的块数
+DIRECT_BLOCK_BYTES = 2 * 1024 * 1024  # 直连路径每连接复用的读缓冲区
 STATE_DIRNAME = ".state"
 _HASH_RE = re.compile(r"[0-9a-f]{40}")
 _CONTENT_RANGE_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
@@ -296,7 +307,21 @@ def _write_state(path: Path, size: int, snapshot: list[tuple[int, int, int]]) ->
 
 def _sync_file(handle: IO[bytes]) -> None:
     handle.flush()
-    os.fsync(handle.fileno())
+    fd = handle.fileno()
+    fdatasync = getattr(os, "fdatasync", None)
+    if fdatasync is not None:
+        fdatasync(fd)
+    else:
+        os.fsync(fd)
+
+
+def _drop_page_cache(handle: IO[bytes]) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    with contextlib.suppress(OSError):
+        fadvise(handle.fileno(), 0, 0, dontneed)
 
 
 def _prepare_file(target: Path, size: int) -> None:
@@ -310,18 +335,12 @@ def _open_file(target: Path) -> IO[bytes]:
 
 
 def _write_chunk(fs: _FileState, offset: int, data: bytes) -> None:
-    """在线程里写一块数据。整个 seek+write 在锁里，两个分段共用句柄时不会交错。"""
+    """在线程里写一块数据。整个写入在锁里，两个分段共用句柄时不会交错。"""
     with fs.io:
         h = fs.handle
         if h is None:
             raise OSError("file handle closed")
-        h.seek(offset)
-        view = memoryview(data)
-        while view:
-            n = h.write(view)
-            if not n:
-                raise OSError(errno.ENOSPC, "short write")
-            view = view[n:]
+        write_at(h, offset, data)
 
 
 def _persist(fs: _FileState, snapshot: list[tuple[int, int, int]]) -> None:
@@ -329,6 +348,7 @@ def _persist(fs: _FileState, snapshot: list[tuple[int, int, int]]) -> None:
     with fs.io:
         if fs.handle is not None:
             _sync_file(fs.handle)
+            _drop_page_cache(fs.handle)
         _write_state(fs.state_path, fs.tf.size, snapshot)
 
 
@@ -340,6 +360,7 @@ def _close_handle(fs: _FileState, *, sync: bool) -> None:
             try:
                 if sync:
                     _sync_file(h)
+                    _drop_page_cache(h)
             finally:
                 h.close()
 
@@ -511,6 +532,9 @@ class Fetcher:
         queue_depth: int = QUEUE_DEPTH,
         on_cdn_403: FileEventFn | None = None,
         on_file_done: FileEventFn | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        direct_io: bool | None = None,
+        direct_block_bytes: int = DIRECT_BLOCK_BYTES,
     ) -> None:
         # 可选事件回调（同步、不抛异常；抛了也会被吞掉）：某文件降到 1 连接后仍 403 时调用
         # on_cdn_403，文件经 CDN 下载完成时调用 on_file_done。供调度器统计连续 403。
@@ -528,6 +552,9 @@ class Fetcher:
         self._write_block = max(1, write_block_bytes)
         self._read_chunk = max(1, read_chunk_bytes)
         self._queue_depth = max(1, queue_depth)
+        self._ssl_context = ssl_context
+        self._direct_io = direct_io
+        self._direct_block = max(1, direct_block_bytes)
         self.tracker = tracker or ProgressTracker(clock)
         self._file_slots = asyncio.Semaphore(max(1, config.max_files))
         self._active_files = 0
@@ -548,6 +575,30 @@ class Fetcher:
         shutil.rmtree(self.state_dir(info_hash), ignore_errors=True)
         self.tracker.clear(info_hash)
         self._task_bytes.pop(info_hash, None)
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def _should_use_direct(self, url: str) -> bool:
+        scheme = urlsplit(url).scheme.lower()
+        if scheme not in ("http", "https"):
+            return False
+        if self._direct_io is False:
+            return False
+        if self._direct_io is True:
+            return True
+        transport = getattr(self._http, "_transport", None)
+        if type(transport) is not httpx.HTTPTransport:
+            return False
+        mounts = getattr(self._http, "_mounts", None)
+        if mounts and any(mounted is not None for mounted in mounts.values()):
+            return False
+        pool = getattr(transport, "_pool", None)
+        if type(pool) is not httpcore.ConnectionPool:
+            return False
+        return not url_uses_proxy(url, trust_env=self._http.trust_env)
 
     # -- 入口 --
 
@@ -878,6 +929,9 @@ class Fetcher:
         start = seg.start + seg.done
         last = seg.end - 1
         headers = {**link.headers, "Range": f"bytes={start}-{last}", "Accept-Encoding": "identity"}
+        if self._should_use_direct(link.url):
+            await self._request_direct(info_hash, fs, seg, link.url, start, last, headers)
+            return
         reader = _BodyReader(
             self._http,
             link.url,
@@ -910,6 +964,87 @@ class Fetcher:
             reader.stop()
             if not cancelled:
                 await reader.wait_closed()  # 连接释放后才重试，CDN 的连接计数才准
+
+    async def _request_direct(
+        self,
+        info_hash: str,
+        fs: _FileState,
+        seg: _Segment,
+        url: str,
+        start: int,
+        last: int,
+        headers: dict[str, str],
+    ) -> None:
+        timeout = self._http.timeout
+        connect_timeout = timeout.connect if timeout.connect is not None else 15.0
+        read_timeout = timeout.read if timeout.read is not None else 60.0
+        writer = DirectSegmentWriter(
+            url=url,
+            headers=headers,
+            start=start,
+            end=last,
+            fs_io_lock=fs.io,
+            get_handle=lambda: fs.handle,
+            loop=asyncio.get_running_loop(),
+            ssl_context=(
+                self._get_ssl_context() if urlsplit(url).scheme.lower() == "https" else None
+            ),
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+            block_bytes=self._direct_block,
+        )
+        cancelled = False
+        writer.start()
+        try:
+            head = await writer.head()
+            if head.status_code == 403:
+                raise _Forbidden("cdn 403")
+            if head.status_code != 206:
+                raise _AttemptError(f"unexpected status {head.status_code}")
+            m = _CONTENT_RANGE_RE.fullmatch(head.headers.get("content-range", "").strip())
+            if m is None or (int(m[1]), int(m[2]), int(m[3])) != (start, last, fs.tf.size):
+                raise _AttemptError(f"bad content-range {head.headers.get('content-range')!r}")
+            te = head.headers.get("transfer-encoding", "")
+            if "chunked" in te.lower():
+                raise _AttemptError("unexpected chunked transfer-encoding")
+            cl = head.headers.get("content-length")
+            if cl is None or not cl.isdigit() or int(cl) != last - start + 1:
+                raise _AttemptError(f"bad content-length {cl!r}")
+            writer.proceed()
+            while True:
+                kind, payload = await writer.next_event()
+                if kind == "written":
+                    n = int(payload)
+                    seg.done += n
+                    fs.written += n
+                    fs.unsynced += n
+                    if info_hash in self._remaining:
+                        self._remaining[info_hash] = max(0, self._remaining[info_hash] - n)
+                    self.tracker.record(info_hash, n)
+                    if (
+                        fs.unsynced >= self._checkpoint_bytes
+                        or self._clock.monotonic() - fs.last_checkpoint >= self._checkpoint_seconds
+                    ):
+                        await self._checkpoint(info_hash, fs)
+                elif kind == "end":
+                    break
+                elif kind == "error":
+                    if isinstance(payload, ExtraBytesError):
+                        raise _AttemptError("cdn sent more bytes than requested") from payload
+                    if isinstance(payload, DirectProtocolError):
+                        raise _AttemptError(str(payload)) from payload
+                    if isinstance(payload, (TimeoutError, ssl.SSLError, ConnectionError)):
+                        raise _AttemptError(repr(payload)) from payload
+                    raise payload
+            if not seg.complete:
+                raise _AttemptError("stream ended early")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            writer.stop()
+            if not cancelled:
+                await writer.wait_closed()
 
     async def _stream_body(
         self, info_hash: str, fs: _FileState, seg: _Segment, chunks: AsyncIterator[bytes]
